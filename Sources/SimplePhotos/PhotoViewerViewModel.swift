@@ -52,6 +52,19 @@ private final class CachedPhotoEntry: @unchecked Sendable {
         self.animatedFrames = animatedFrames
         self.dominantBorderColor = dominantBorderColor
     }
+
+    func withUpdatedURL(_ newURL: URL) -> CachedPhotoEntry {
+        var updatedMeta = metadata
+        updatedMeta.filename = newURL.lastPathComponent
+        updatedMeta.filePath = newURL.path
+        return CachedPhotoEntry(
+            nsImage: nsImage,
+            cgImage: cgImage,
+            metadata: updatedMeta,
+            animatedFrames: animatedFrames,
+            dominantBorderColor: dominantBorderColor
+        )
+    }
 }
 
 @MainActor
@@ -81,6 +94,7 @@ public final class PhotoViewerViewModel: ObservableObject {
     @Published public private(set) var isUpdatingDefaultViewer: Bool = false
     @Published public private(set) var isSearchingYandex: Bool = false
     @Published public private(set) var isRemovingBackground: Bool = false
+    @Published public private(set) var backgroundRemovalStatus: String? = nil
     @Published public private(set) var detectedBackgroundColor: NSColor?
     @Published public var autoBackgroundColorEnabled: Bool = {
         if let stored = UserDefaults.standard.object(forKey: "automaticBackgroundEnabled_v2") as? Bool {
@@ -116,12 +130,31 @@ public final class PhotoViewerViewModel: ObservableObject {
     @Published public var isRenamingFilename: Bool = false
     @Published public var renameDraftText: String = ""
 
-    // Tracks per-URL session rotation and created crop files for undo
+    private enum UndoAction {
+        case createdFile(createdURL: URL, originalURL: URL)
+        case fileOverwrite(url: URL, backupURL: URL, label: String)
+        case transform(url: URL, previousRotationDegrees: Int, previousFlipped: Bool, label: String)
+    }
+
+    private nonisolated static let writableTransformExtensions: Set<String> = [
+        "jpg", "jpeg", "jpe", "png", "heic", "heif", "tiff", "tif", "bmp"
+    ]
+
+    private static let transformBackupDirectory: URL = {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SimplePhotos-TransformUndo-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    // Tracks per-URL session transforms (for view-only formats like GIF/WebP) and undo history
     private var sessionRotations: [URL: Int] = [:]
-    private var createdCropURLsStack: [(createdURL: URL, originalURL: URL)] = []
+    private var sessionFlips: [URL: Bool] = [:]
+    private var undoStack: [UndoAction] = []
     private let photoCache = NSCache<NSURL, CachedPhotoEntry>()
     private var slideshowTimer: Timer?
     private var animTimer: Timer?
+    private var animGeneration: Int = 0
     private var currentAnimatedFrames: [AnimatedFrame] = []
     private var currentAnimFrameIndex: Int = 0
     private var toastWorkItem: DispatchWorkItem?
@@ -295,7 +328,7 @@ public final class PhotoViewerViewModel: ObservableObject {
     private func openSingleFileWithSiblings(_ fileURL: URL) {
         let standardizedTarget = fileURL.standardizedFileURL
         guard Self.isSupportedImageFile(standardizedTarget) else {
-            showToast("Unsupported file format (images & GIF/WebP only)")
+            showToast("Unsupported file format")
             return
         }
 
@@ -375,15 +408,21 @@ public final class PhotoViewerViewModel: ObservableObject {
         currentIndex = clampedIndex
         let url = imageURLs[clampedIndex]
 
-        // Reset zoom, pan, rename & selection on image change, restore any session rotation for this URL
+        // Reset zoom, pan, rename & selection on image change, restore any in-memory transforms (e.g. GIF/WebP)
         zoomScale = 1.0
         panOffset = .zero
-        isFlippedHorizontally = false
+        isFlippedHorizontally = sessionFlips[url] ?? false
         normalizedSelectionRect = nil
         isCropToolActive = false
         isRenamingFilename = false
         rotationDegrees = sessionRotations[url] ?? 0
-        canUndoEdit = !createdCropURLsStack.isEmpty
+        undoStack.removeAll { action in
+            if case .transform(let transformURL, _, _, _) = action {
+                return transformURL.standardizedFileURL.path != url.standardizedFileURL.path
+            }
+            return false
+        }
+        canUndoEdit = !undoStack.isEmpty
 
         loadImage(for: url)
         preloadNeighbors(around: clampedIndex)
@@ -438,6 +477,7 @@ public final class PhotoViewerViewModel: ObservableObject {
     }
 
     private func applyLoadedEntry(_ entry: CachedPhotoEntry) {
+        stopAnimatedTimer()
         self.currentImage = entry.nsImage
         self.currentCGImage = entry.cgImage
         self.metadata = entry.metadata
@@ -450,17 +490,22 @@ public final class PhotoViewerViewModel: ObservableObject {
     }
 
     private func startAnimatedTimer() {
-        stopAnimatedTimer()
+        animGeneration &+= 1
+        animTimer?.invalidate()
+        animTimer = nil
         guard currentAnimatedFrames.count > 1 else { return }
         scheduleNextAnimFrame()
     }
 
     private func scheduleNextAnimFrame() {
         guard currentAnimatedFrames.count > 1 else { return }
+        let generation = animGeneration
         let duration = max(0.02, currentAnimatedFrames[currentAnimFrameIndex].duration)
         let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.currentAnimatedFrames.count > 1 else { return }
+                guard let self,
+                      self.animGeneration == generation,
+                      self.currentAnimatedFrames.count > 1 else { return }
                 self.currentAnimFrameIndex = (self.currentAnimFrameIndex + 1) % self.currentAnimatedFrames.count
                 self.currentCGImage = self.currentAnimatedFrames[self.currentAnimFrameIndex].cgImage
                 self.scheduleNextAnimFrame()
@@ -471,6 +516,7 @@ public final class PhotoViewerViewModel: ObservableObject {
     }
 
     private func stopAnimatedTimer() {
+        animGeneration &+= 1
         animTimer?.invalidate()
         animTimer = nil
         currentAnimatedFrames = []
@@ -763,8 +809,11 @@ public final class PhotoViewerViewModel: ObservableObject {
         }
 
         let count = CGImageSourceGetCount(source)
+        let ext = url.pathExtension.lowercased()
+        let supportsAnimation = ["gif", "webp", "png", "apng"].contains(ext)
+        let isActuallyAnimated = count > 1 && supportsAnimation && isAnimatedImageSource(source)
         meta.frameCount = count
-        meta.isAnimated = count > 1
+        meta.isAnimated = isActuallyAnimated
 
         if let uti = CGImageSourceGetType(source) as String?,
            let utType = UTType(uti),
@@ -871,22 +920,173 @@ public final class PhotoViewerViewModel: ObservableObject {
         }
     }
 
-    public func rotateLeft() {
-        rotationDegrees = (rotationDegrees - 90 + 360) % 360
-        if let url = currentURL {
-            sessionRotations[url] = rotationDegrees
+    private nonisolated static func writableUTTypeIdentifier(for url: URL) -> CFString? {
+        switch url.pathExtension.lowercased() {
+        case "jpg", "jpeg", "jpe": return UTType.jpeg.identifier as CFString
+        case "png":                return UTType.png.identifier as CFString
+        case "heic", "heif":       return UTType.heic.identifier as CFString
+        case "tiff", "tif":        return UTType.tiff.identifier as CFString
+        case "bmp":                return UTType.bmp.identifier as CFString
+        default:                   return nil
         }
+    }
+
+    private func canPersistTransformToDisk(for url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard Self.writableTransformExtensions.contains(ext),
+              !metadata.isAnimated,
+              currentAnimatedFrames.count <= 1,
+              currentCGImage != nil else {
+            return false
+        }
+        return Self.writableUTTypeIdentifier(for: url) != nil
+    }
+
+    private func applyTransform(rotationDelta: Int, flipHorizontally: Bool, label: String) {
+        if let url = currentURL,
+           canPersistTransformToDisk(for: url),
+           let cgImage = currentCGImage,
+           let utTypeID = Self.writableUTTypeIdentifier(for: url) {
+            let totalRot = ((rotationDegrees + rotationDelta) % 360 + 360) % 360
+            let totalFlip = flipHorizontally ? !isFlippedHorizontally : isFlippedHorizontally
+            let transformedCG = Self.createOrientedCGImage(
+                from: cgImage,
+                rotationDegrees: totalRot,
+                isFlippedHorizontally: totalFlip
+            )
+
+            if let backupURL = persistImageOverwrite(
+                transformedCG,
+                to: url,
+                utTypeIdentifier: utTypeID
+            ) {
+                let stdURL = url.standardizedFileURL
+                undoStack.append(.fileOverwrite(url: stdURL, backupURL: backupURL, label: label))
+                canUndoEdit = true
+
+                rotationDegrees = 0
+                isFlippedHorizontally = false
+                sessionRotations.removeValue(forKey: url)
+                sessionFlips.removeValue(forKey: url)
+
+                let updatedNS = NSImage(cgImage: transformedCG, size: NSSize(width: transformedCG.width, height: transformedCG.height))
+                let updatedMeta = Self.extractMetadata(from: url, fallbackCGImage: transformedCG)
+                let dominant = Self.extractDominantBorderColor(from: transformedCG)
+                let newEntry = CachedPhotoEntry(
+                    nsImage: updatedNS,
+                    cgImage: transformedCG,
+                    metadata: updatedMeta,
+                    animatedFrames: [],
+                    dominantBorderColor: dominant
+                )
+                photoCache.setObject(newEntry, forKey: url as NSURL)
+                currentImage = updatedNS
+                currentCGImage = transformedCG
+                metadata = updatedMeta
+                detectedBackgroundColor = dominant
+                return
+            }
+        }
+
+        // Non-destructive fallback (animated GIF/WebP/APNG, RAW/SVG, or if no loaded CGImage yet)
+        if let url = currentURL {
+            undoStack.append(.transform(
+                url: url.standardizedFileURL,
+                previousRotationDegrees: rotationDegrees,
+                previousFlipped: isFlippedHorizontally,
+                label: label
+            ))
+            canUndoEdit = true
+        }
+        if rotationDelta != 0 {
+            rotationDegrees = (rotationDegrees + rotationDelta + 360) % 360
+            if let url = currentURL {
+                sessionRotations[url] = rotationDegrees
+            }
+        }
+        if flipHorizontally {
+            isFlippedHorizontally.toggle()
+            if let url = currentURL {
+                sessionFlips[url] = isFlippedHorizontally
+            }
+        }
+        if let url = currentURL {
+            let ext = url.pathExtension.lowercased()
+            if ext == "gif" || ext == "webp" || metadata.isAnimated {
+                showToast("Not saved for \(ext.uppercased())")
+            }
+        }
+    }
+
+    private func persistImageOverwrite(
+        _ cgImage: CGImage,
+        to targetURL: URL,
+        utTypeIdentifier: CFString
+    ) -> URL? {
+        let fm = FileManager.default
+        let ext = targetURL.pathExtension.isEmpty ? "png" : targetURL.pathExtension
+        let backupURL = Self.transformBackupDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        do {
+            try fm.copyItem(at: targetURL, to: backupURL)
+        } catch {
+            return nil
+        }
+
+        var outputProps: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.95
+        ]
+        if let source = CGImageSourceCreateWithURL(targetURL as CFURL, nil),
+           var srcProps = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            srcProps[kCGImagePropertyOrientation] = 1
+            srcProps[kCGImagePropertyPixelWidth] = cgImage.width
+            srcProps[kCGImagePropertyPixelHeight] = cgImage.height
+            if var tiff = srcProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff[kCGImagePropertyTIFFOrientation] = 1
+                srcProps[kCGImagePropertyTIFFDictionary] = tiff
+            }
+            for (k, v) in srcProps {
+                outputProps[k] = v
+            }
+        } else {
+            outputProps[kCGImagePropertyOrientation] = 1
+        }
+
+        let parentDir = targetURL.deletingLastPathComponent()
+        let tempURL = parentDir.appendingPathComponent(".simplephotos-tmp-\(UUID().uuidString).\(ext)")
+        guard let dest = CGImageDestinationCreateWithURL(tempURL as CFURL, utTypeIdentifier, 1, nil) else {
+            try? fm.removeItem(at: backupURL)
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, outputProps as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            try? fm.removeItem(at: tempURL)
+            try? fm.removeItem(at: backupURL)
+            return nil
+        }
+
+        do {
+            _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            try? fm.removeItem(at: backupURL)
+            return nil
+        }
+
+        NSWorkspace.shared.noteFileSystemChanged(targetURL.path)
+        NSWorkspace.shared.noteFileSystemChanged(parentDir.path)
+        return backupURL
+    }
+
+    public func rotateLeft() {
+        applyTransform(rotationDelta: -90, flipHorizontally: false, label: "rotation")
     }
 
     public func rotateRight() {
-        rotationDegrees = (rotationDegrees + 90) % 360
-        if let url = currentURL {
-            sessionRotations[url] = rotationDegrees
-        }
+        applyTransform(rotationDelta: 90, flipHorizontally: false, label: "rotation")
     }
 
     public func toggleFlipHorizontal() {
-        isFlippedHorizontally.toggle()
+        applyTransform(rotationDelta: 0, flipHorizontally: true, label: "flip")
     }
 
     public func toggleAutoBackgroundColor() {
@@ -904,8 +1104,23 @@ public final class PhotoViewerViewModel: ObservableObject {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
             photoCache.removeObject(forKey: url as NSURL)
             sessionRotations.removeValue(forKey: url)
-            createdCropURLsStack.removeAll { $0.createdURL.path == url.standardizedFileURL.path }
-            canUndoEdit = !createdCropURLsStack.isEmpty
+            sessionFlips.removeValue(forKey: url)
+            let trashedPath = url.standardizedFileURL.path
+            undoStack.removeAll { action in
+                switch action {
+                case .createdFile(let createdURL, _):
+                    return createdURL.standardizedFileURL.path == trashedPath
+                case .fileOverwrite(let fileURL, let backupURL, _):
+                    if fileURL.standardizedFileURL.path == trashedPath {
+                        try? FileManager.default.removeItem(at: backupURL)
+                        return true
+                    }
+                    return false
+                case .transform(let transformURL, _, _, _):
+                    return transformURL.standardizedFileURL.path == trashedPath
+                }
+            }
+            canUndoEdit = !undoStack.isEmpty
             imageURLs.remove(at: currentIndex)
 
             if !isFullScreen {
@@ -963,8 +1178,28 @@ public final class PhotoViewerViewModel: ObservableObject {
 
             if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
                 let dir = appSupport.appendingPathComponent("SimplePhotos", isDirectory: true)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let wallpaperFile = dir.appendingPathComponent("wallpaper-\(Int(Date().timeIntervalSince1970)).png")
+                let fm = FileManager.default
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+                // Prune older generated wallpaper PNGs so they don't pile up indefinitely
+                if let existing = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.creationDateKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    let oldWallpapers = existing
+                        .filter { $0.lastPathComponent.hasPrefix("wallpaper-") && $0.pathExtension.lowercased() == "png" }
+                        .sorted { a, b in
+                            let da = (try? a.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                            let db = (try? b.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                            return da > db
+                        }
+                    for stale in oldWallpapers.dropFirst(2) {
+                        try? fm.removeItem(at: stale)
+                    }
+                }
+
+                let wallpaperFile = dir.appendingPathComponent("wallpaper-\(Int(Date().timeIntervalSince1970 * 1000)).png")
                 if let dest = CGImageDestinationCreateWithURL(wallpaperFile as CFURL, UTType.png.identifier as CFString, 1, nil) {
                     CGImageDestinationAddImage(dest, finalCG, nil)
                     if CGImageDestinationFinalize(dest) {
@@ -1046,16 +1281,28 @@ public final class PhotoViewerViewModel: ObservableObject {
 
             if let cached = photoCache.object(forKey: oldURL as NSURL) {
                 photoCache.removeObject(forKey: oldURL as NSURL)
-                photoCache.setObject(cached, forKey: newURL as NSURL)
+                photoCache.setObject(cached.withUpdatedURL(newURL), forKey: newURL as NSURL)
             }
             if let rot = sessionRotations.removeValue(forKey: oldURL) {
                 sessionRotations[newURL] = rot
             }
+            if let flip = sessionFlips.removeValue(forKey: oldURL) {
+                sessionFlips[newURL] = flip
+            }
             let oldPath = oldURL.standardizedFileURL.path
-            createdCropURLsStack = createdCropURLsStack.map { entry in
-                let newCreated = entry.createdURL.path == oldPath ? newURL : entry.createdURL
-                let newOrig = entry.originalURL.path == oldPath ? newURL : entry.originalURL
-                return (createdURL: newCreated, originalURL: newOrig)
+            undoStack = undoStack.map { action in
+                switch action {
+                case .createdFile(let createdURL, let originalURL):
+                    let newCreated = createdURL.standardizedFileURL.path == oldPath ? newURL : createdURL
+                    let newOrig = originalURL.standardizedFileURL.path == oldPath ? newURL : originalURL
+                    return .createdFile(createdURL: newCreated, originalURL: newOrig)
+                case .fileOverwrite(let fileURL, let backupURL, let label):
+                    let updatedURL = fileURL.standardizedFileURL.path == oldPath ? newURL : fileURL
+                    return .fileOverwrite(url: updatedURL, backupURL: backupURL, label: label)
+                case .transform(let transformURL, let prevRot, let prevFlip, let label):
+                    let updatedURL = transformURL.standardizedFileURL.path == oldPath ? newURL : transformURL
+                    return .transform(url: updatedURL, previousRotationDegrees: prevRot, previousFlipped: prevFlip, label: label)
+                }
             }
 
             imageURLs[currentIndex] = newURL
@@ -1132,6 +1379,17 @@ public final class PhotoViewerViewModel: ObservableObject {
         guard hasImages else { return }
         if hasActiveSelection || isCropToolActive {
             clearSelection()
+        } else {
+            isCropToolActive = true
+            normalizedSelectionRect = CGRect(x: 0.12, y: 0.12, width: 0.76, height: 0.76)
+        }
+    }
+
+    /// Used by ⌘K / Edit → Crop: crops immediately if a selection is active, otherwise starts crop mode.
+    public func cropOrStartCropMode() {
+        guard hasImages else { return }
+        if hasActiveSelection {
+            cropToSelection()
         } else {
             isCropToolActive = true
             normalizedSelectionRect = CGRect(x: 0.12, y: 0.12, width: 0.76, height: 0.76)
@@ -1223,7 +1481,7 @@ public final class PhotoViewerViewModel: ObservableObject {
             return
         }
 
-        createdCropURLsStack.append((createdURL: newURL, originalURL: originalURL))
+        undoStack.append(.createdFile(createdURL: newURL, originalURL: originalURL))
         canUndoEdit = true
         normalizedSelectionRect = nil
         isCropToolActive = false
@@ -1246,12 +1504,27 @@ public final class PhotoViewerViewModel: ObservableObject {
         showToast("Saved “\(newURL.lastPathComponent)”")
     }
 
-    /// Uses macOS native Vision subject lifting (Quick Actions -> Remove Background) and saves the result
+    public var isPhotoshopInstalled: Bool {
+        PhotoshopBackgroundRemover.isInstalled
+    }
+
+    /// Removes the background using Adobe Photoshop (if installed) and saves the result
     /// as a brand-new transparent PNG file (`<name>_nobg.png`) alongside the untouched original.
-    public func removeBackgroundFromCurrentImage() {
+    public func removeBackgroundWithPhotoshop() {
+        removeBackgroundFromCurrentImage(usingPhotoshop: true)
+    }
+
+    /// Uses macOS native Vision subject lifting (or Adobe Photoshop when `usingPhotoshop` is true)
+    /// and saves the result as a brand-new transparent PNG file (`<name>_nobg.png`) alongside the untouched original.
+    public func removeBackgroundFromCurrentImage(usingPhotoshop: Bool = false) {
         guard let originalURL = currentURL,
               let cgImage = currentCGImage,
               !isRemovingBackground else {
+            return
+        }
+
+        if usingPhotoshop && !PhotoshopBackgroundRemover.isInstalled {
+            showToast(BackgroundRemovalError.photoshopNotInstalled.localizedDescription)
             return
         }
 
@@ -1262,15 +1535,29 @@ public final class PhotoViewerViewModel: ObservableObject {
         )
 
         isRemovingBackground = true
-        showToast("Removing background…")
+        backgroundRemovalStatus = usingPhotoshop ? "Starting Photoshop…" : "Removing background…"
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 let cutoutCG = try await Task.detached(priority: .userInitiated) {
-                    try BackgroundRemover.removeBackground(from: oriented)
+                    if usingPhotoshop {
+                        return try PhotoshopBackgroundRemover.removeBackground(from: oriented) { [weak self] status in
+                            Task { @MainActor in
+                                guard let self, self.isRemovingBackground else { return }
+                                self.backgroundRemovalStatus = status
+                            }
+                        }
+                    } else {
+                        return try BackgroundRemover.removeBackground(from: oriented)
+                    }
                 }.value
 
                 self.isRemovingBackground = false
+                self.backgroundRemovalStatus = nil
+                if usingPhotoshop {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
 
                 guard let newURL = self.saveAsNewImageFile(
                     cutoutCG,
@@ -1282,7 +1569,7 @@ public final class PhotoViewerViewModel: ObservableObject {
                     return
                 }
 
-                self.createdCropURLsStack.append((createdURL: newURL, originalURL: originalURL))
+                self.undoStack.append(.createdFile(createdURL: newURL, originalURL: originalURL))
                 self.canUndoEdit = true
 
                 let stayedOnSamePhoto = (self.currentURL?.standardizedFileURL.path == originalURL.standardizedFileURL.path)
@@ -1314,38 +1601,88 @@ public final class PhotoViewerViewModel: ObservableObject {
                 self.showToast("Saved “\(newURL.lastPathComponent)”")
             } catch {
                 self.isRemovingBackground = false
+                self.backgroundRemovalStatus = nil
+                if usingPhotoshop {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
                 self.showToast(error.localizedDescription)
             }
         }
     }
 
     public func undoLastEdit() {
-        guard let lastEntry = createdCropURLsStack.popLast() else {
+        guard let lastAction = undoStack.popLast() else {
             return
         }
-        canUndoEdit = !createdCropURLsStack.isEmpty
+        canUndoEdit = !undoStack.isEmpty
 
-        let createdURL = lastEntry.createdURL
-        let originalURL = lastEntry.originalURL
+        switch lastAction {
+        case .transform(let url, let prevRot, let prevFlip, let label):
+            rotationDegrees = prevRot
+            isFlippedHorizontally = prevFlip
+            sessionRotations[url] = prevRot
+            sessionFlips[url] = prevFlip
+            showToast("Undid \(label)")
+            return
+        case .fileOverwrite(let fileURL, let backupURL, let label):
+            let fm = FileManager.default
+            let parentDir = fileURL.deletingLastPathComponent()
+            let ext = fileURL.pathExtension.isEmpty ? "png" : fileURL.pathExtension
+            let tempURL = parentDir.appendingPathComponent(".simplephotos-restore-\(UUID().uuidString).\(ext)")
+            defer { try? fm.removeItem(at: backupURL) }
 
-        try? FileManager.default.trashItem(at: createdURL, resultingItemURL: nil)
-        photoCache.removeObject(forKey: createdURL as NSURL)
+            if fm.fileExists(atPath: backupURL.path) {
+                do {
+                    try fm.copyItem(at: backupURL, to: tempURL)
+                    _ = try fm.replaceItemAt(fileURL, withItemAt: tempURL)
+                } catch {
+                    try? fm.removeItem(at: tempURL)
+                    showToast("Could not restore original file")
+                    return
+                }
+            }
 
-        let parentDir = originalURL.deletingLastPathComponent()
-        let updatedSiblings = Self.scanImagesInDirectory(parentDir).map { $0.standardizedFileURL }
-        if !updatedSiblings.isEmpty {
-            imageURLs = updatedSiblings
-        } else {
-            imageURLs.removeAll { $0.path == createdURL.path }
+            photoCache.removeObject(forKey: fileURL as NSURL)
+            sessionRotations.removeValue(forKey: fileURL)
+            sessionFlips.removeValue(forKey: fileURL)
+            NSWorkspace.shared.noteFileSystemChanged(fileURL.path)
+            NSWorkspace.shared.noteFileSystemChanged(parentDir.path)
+
+            if currentURL?.standardizedFileURL.path == fileURL.standardizedFileURL.path {
+                rotationDegrees = 0
+                isFlippedHorizontally = false
+                loadCurrentImageSynchronously()
+            } else if let idx = imageURLs.firstIndex(where: { $0.standardizedFileURL.path == fileURL.standardizedFileURL.path }) {
+                selectImage(at: idx, forceReload: true)
+            }
+            showToast("Undid \(label)")
+            return
+        case .createdFile(let createdURL, let originalURL):
+            try? FileManager.default.trashItem(at: createdURL, resultingItemURL: nil)
+            photoCache.removeObject(forKey: createdURL as NSURL)
+
+            let parentDir = originalURL.deletingLastPathComponent()
+            let updatedSiblings = Self.scanImagesInDirectory(parentDir).map { $0.standardizedFileURL }
+            if !updatedSiblings.isEmpty {
+                imageURLs = updatedSiblings
+            } else {
+                imageURLs.removeAll { $0.path == createdURL.path }
+            }
+
+            if let origIdx = imageURLs.firstIndex(where: { $0.path == originalURL.path }) {
+                selectImage(at: origIdx, forceReload: true)
+            } else if !imageURLs.isEmpty {
+                selectImage(at: min(currentIndex, imageURLs.count - 1), forceReload: true)
+            } else {
+                stopAnimatedTimer()
+                currentIndex = 0
+                currentImage = nil
+                currentCGImage = nil
+                metadata = ImageMetadata()
+            }
+
+            showToast("Removed “\(createdURL.lastPathComponent)”")
         }
-
-        if let origIdx = imageURLs.firstIndex(where: { $0.path == originalURL.path }) {
-            selectImage(at: origIdx, forceReload: true)
-        } else if !imageURLs.isEmpty {
-            selectImage(at: min(currentIndex, imageURLs.count - 1), forceReload: true)
-        }
-
-        showToast("Undid (removed “\(createdURL.lastPathComponent)”)")
     }
 
     /// Writes `newCGImage` to a brand-new unique file alongside `originalURL`, leaving `originalURL` untouched.
@@ -1430,14 +1767,19 @@ public final class PhotoViewerViewModel: ObservableObject {
         let targetW = Int(rotSwap ? origH : origW)
         let targetH = Int(rotSwap ? origW : origH)
 
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
+        let targetCS: CGColorSpace
+        if let srcCS = cgImage.colorSpace, srcCS.model == .rgb {
+            targetCS = srcCS
+        } else {
+            targetCS = CGColorSpace(name: CGColorSpace.sRGB)!
+        }
+        guard let ctx = CGContext(
                   data: nil,
                   width: targetW,
                   height: targetH,
                   bitsPerComponent: 8,
                   bytesPerRow: targetW * 4,
-                  space: colorSpace,
+                  space: targetCS,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
             return cgImage

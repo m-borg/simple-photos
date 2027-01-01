@@ -1,4 +1,7 @@
 import AppKit
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
 import XCTest
 @testable import SimplePhotos
 
@@ -298,12 +301,11 @@ final class PhotoViewerViewModelTests: XCTestCase {
         XCTAssertEqual(decodedRep.pixelsHigh, 256)
 
         let searchURL = YandexImageSearch.buildSearchURL(
-            uploadedImageURL: "https://avatars.mds.yandex.net/get-images-cbir/12345/orig",
-            zone: "com"
+            uploadedImageURL: "https://avatars.mds.yandex.net/get-images-cbir/12345/orig"
         )
         XCTAssertEqual(
             searchURL?.absoluteString,
-            "https://yandex.com/images/search?rpt=imageview&url=https%3A%2F%2Favatars.mds.yandex.net%2Fget-images-cbir%2F12345%2Forig"
+            "https://yandex.ru/images/search?rpt=imageview&url=https%3A%2F%2Favatars.mds.yandex.net%2Fget-images-cbir%2F12345%2Forig"
         )
     }
 
@@ -438,5 +440,269 @@ final class PhotoViewerViewModelTests: XCTestCase {
 
         vm.moveCurrentImageToTrash()
         XCTAssertFalse(vm.canUndoEdit)
+    }
+
+    func testRenamedImageMetadataStaysUpdatedAcrossNavigation() throws {
+        let firstURL = try createTestPNG(named: "a_first.png", width: 100, height: 100)
+        _ = try createTestPNG(named: "b_second.png", width: 100, height: 100)
+
+        let vm = PhotoViewerViewModel()
+        vm.open(urls: [firstURL])
+        vm.loadCurrentImageSynchronously()
+
+        vm.beginRenamingCurrentImage()
+        XCTAssertTrue(vm.commitRenameCurrentImage(to: "a_renamed"))
+        XCTAssertEqual(vm.metadata.filename, "a_renamed.png")
+
+        // Navigate to second image and back — cache must reflect new filename/path
+        vm.nextImage()
+        vm.loadCurrentImageSynchronously()
+        XCTAssertEqual(vm.metadata.filename, "b_second.png")
+
+        vm.previousImage()
+        vm.loadCurrentImageSynchronously()
+        XCTAssertEqual(vm.metadata.filename, "a_renamed.png")
+        XCTAssertEqual(vm.metadata.filePath, tempDir.appendingPathComponent("a_renamed.png").standardizedFileURL.path)
+    }
+
+    func testCropOrStartCropModeCropsWhenSelectionActive() throws {
+        let imgURL = try createTestPNG(named: "cmdk_crop.png", width: 400, height: 200)
+        let vm = PhotoViewerViewModel()
+        vm.open(urls: [imgURL])
+        vm.loadCurrentImageSynchronously()
+
+        // No selection -> starts crop mode with default selection box
+        vm.cropOrStartCropMode()
+        XCTAssertTrue(vm.hasActiveSelection)
+
+        // Selection active -> crops to a new file instead of clearing selection
+        vm.normalizedSelectionRect = CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+        vm.cropOrStartCropMode()
+        vm.loadCurrentImageSynchronously()
+
+        XCTAssertFalse(vm.hasActiveSelection)
+        XCTAssertEqual(vm.currentURL?.lastPathComponent, "cmdk_crop_cropped.png")
+        XCTAssertEqual(vm.currentCGImage?.width, 200)
+        XCTAssertEqual(vm.currentCGImage?.height, 100)
+    }
+
+    func testAnimatedGIFPlaybackAdvancesFrames() throws {
+        // Create a 3-frame animated GIF (red, green, blue) with 0.05s frame delay
+        let gifURL = tempDir.appendingPathComponent("anim_test.gif")
+        let staticURL = try createTestPNG(named: "z_static.png", width: 40, height: 40, fillColor: .white)
+        let colors: [NSColor] = [.red, .green, .blue]
+        guard let dest = CGImageDestinationCreateWithURL(gifURL as CFURL, UTType.gif.identifier as CFString, colors.count, nil) else {
+            XCTFail("Could not create GIF destination")
+            return
+        }
+        let fileProps: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]
+        ]
+        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
+        let frameProps: [CFString: Any] = [
+            kCGImagePropertyGIFDictionary: [
+                kCGImagePropertyGIFDelayTime: 0.05,
+                kCGImagePropertyGIFUnclampedDelayTime: 0.05
+            ]
+        ]
+        for color in colors {
+            let size = NSSize(width: 40, height: 40)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            color.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            img.unlockFocus()
+            var rect = NSRect(origin: .zero, size: size)
+            guard let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+                XCTFail("Could not create frame CGImage")
+                return
+            }
+            CGImageDestinationAddImage(dest, cg, frameProps as CFDictionary)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let vm = PhotoViewerViewModel()
+        vm.open(urls: [gifURL, staticURL])
+
+        // Pump run loop for async load + multiple frames
+        var seenPointers = Set<ObjectIdentifier>()
+        var seenColors = Set<String>()
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            if let cg = vm.currentCGImage {
+                seenPointers.insert(ObjectIdentifier(cg))
+                var px = [UInt8](repeating: 0, count: 4)
+                if let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    ctx.draw(cg, in: CGRect(x: -20, y: -20, width: cg.width, height: cg.height))
+                    seenColors.insert("\(px[0]/64)-\(px[1]/64)-\(px[2]/64)")
+                }
+            }
+        }
+        XCTAssertTrue(vm.metadata.isAnimated)
+        XCTAssertEqual(vm.metadata.frameCount, 3)
+        XCTAssertEqual(seenPointers.count, 3, "GIF playback must cycle through all 3 decoded frames")
+        XCTAssertEqual(seenColors.count, 3, "GIF playback must render all 3 distinct frame colors")
+
+        // Navigating to a static image must stop animation
+        vm.nextImage()
+        vm.loadCurrentImageSynchronously()
+        let staticCG = vm.currentCGImage.map(ObjectIdentifier.init)
+        let stopDeadline = Date().addingTimeInterval(0.25)
+        while Date() < stopDeadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(vm.currentCGImage.map(ObjectIdentifier.init), staticCG, "Animation timer must stop after leaving GIF")
+    }
+
+    func testPhotoshopScriptGenerationEscapesPathsAndFallsBackSafely() {
+        let inputPath = "/tmp/my \"quoted\" folder/café's photo.png"
+        let outputPath = "/tmp/out\\dir/result_nobg.png"
+
+        let jsx = PhotoshopBackgroundRemover.buildExtendScript(inputPath: inputPath, outputPath: outputPath)
+        XCTAssertTrue(jsx.contains(#"new File("/tmp/my \"quoted\" folder/café's photo.png")"#))
+        XCTAssertTrue(jsx.contains(#"new File("/tmp/out\\dir/result_nobg.png")"#))
+        XCTAssertTrue(jsx.contains(#"stringIDToTypeID("removeBackground")"#))
+        XCTAssertTrue(jsx.contains(#"stringIDToTypeID("autoCutout")"#))
+        XCTAssertTrue(jsx.contains("SaveOptions.DONOTSAVECHANGES"))
+
+        let appleScript = PhotoshopBackgroundRemover.buildAppleScript(
+            appPath: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app",
+            scriptPath: "/tmp/a \"quoted\" script.jsx"
+        )
+        XCTAssertTrue(appleScript.contains(#"POSIX file "/tmp/a \"quoted\" script.jsx""#))
+        XCTAssertTrue(appleScript.contains(#"tell application "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app""#))
+        XCTAssertTrue(appleScript.contains("do javascript file jsxFile"))
+        XCTAssertFalse(appleScript.contains("activate"), "Photoshop script must not steal focus with activate")
+
+        let quitScript = PhotoshopBackgroundRemover.buildQuitAppleScript(
+            appPath: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app"
+        )
+        XCTAssertTrue(quitScript.contains("if (count of documents) is 0 then"))
+        XCTAssertTrue(quitScript.contains("quit"))
+    }
+
+    func testPhotoshopVersionSupportAcrossPastAndFutureReleases() {
+        XCTAssertFalse(PhotoshopBackgroundRemover.isSupportedVersion("18.1.0"))
+        XCTAssertFalse(PhotoshopBackgroundRemover.isSupportedVersion("19.0.0"))
+        XCTAssertTrue(PhotoshopBackgroundRemover.isSupportedVersion("19.1.0"))
+        XCTAssertTrue(PhotoshopBackgroundRemover.isSupportedVersion("21.0.0"))
+        XCTAssertTrue(PhotoshopBackgroundRemover.isSupportedVersion("27.1.0"))
+        XCTAssertTrue(PhotoshopBackgroundRemover.isSupportedVersion("35.0.0"))
+        XCTAssertTrue(PhotoshopBackgroundRemover.isSupportedVersion(nil))
+
+        XCTAssertEqual(
+            PhotoshopBackgroundRemover.compareVersions(
+                PhotoshopBackgroundRemover.parseVersion("27.1.0"),
+                PhotoshopBackgroundRemover.parseVersion("28.0.0")
+            ),
+            .orderedAscending
+        )
+        XCTAssertEqual(
+            PhotoshopBackgroundRemover.compareVersions(
+                PhotoshopBackgroundRemover.parseVersion("22.5.1"),
+                PhotoshopBackgroundRemover.parseVersion("22.5.0")
+            ),
+            .orderedDescending
+        )
+    }
+
+    func testUndoRevertsFlipAndRotationTransforms() throws {
+        // Create a 200x100 PNG with red left half and blue right half so flip & rotate are verifiable on disk
+        let imgURL = tempDir.appendingPathComponent("transform.png")
+        let size = NSSize(width: 200, height: 100)
+        let img = NSImage(size: size)
+        img.lockFocus()
+        NSColor.red.setFill()
+        NSRect(x: 0, y: 0, width: 100, height: 100).fill()
+        NSColor.blue.setFill()
+        NSRect(x: 100, y: 0, width: 100, height: 100).fill()
+        img.unlockFocus()
+        var rect = NSRect(origin: .zero, size: size)
+        guard let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil),
+              let dest = CGImageDestinationCreateWithURL(imgURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            XCTFail("Failed to create test PNG")
+            return
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let originalData = try Data(contentsOf: imgURL)
+
+        let vm = PhotoViewerViewModel()
+        vm.open(urls: [imgURL])
+        vm.loadCurrentImageSynchronously()
+        let origW = try XCTUnwrap(vm.currentCGImage?.width)
+        let origH = try XCTUnwrap(vm.currentCGImage?.height)
+
+        XCTAssertFalse(vm.canUndoEdit)
+        XCTAssertFalse(vm.isFlippedHorizontally)
+        XCTAssertEqual(vm.rotationDegrees, 0)
+
+        // Flip persists to disk immediately
+        vm.toggleFlipHorizontal()
+        XCTAssertTrue(vm.canUndoEdit)
+        XCTAssertFalse(vm.isFlippedHorizontally, "Transform should be baked to disk")
+        XCTAssertNotEqual(try Data(contentsOf: imgURL), originalData)
+
+        // Rotate persists to disk (dimensions swap WxH -> HxW)
+        vm.rotateRight()
+        let reopened = PhotoViewerViewModel()
+        reopened.open(urls: [imgURL])
+        reopened.loadCurrentImageSynchronously()
+        XCTAssertEqual(reopened.currentCGImage?.width, origH)
+        XCTAssertEqual(reopened.currentCGImage?.height, origW)
+
+        // First undo reverts rotation (back to WxH flipped)
+        vm.undoLastEdit()
+        XCTAssertEqual(vm.currentCGImage?.width, origW)
+        XCTAssertEqual(vm.currentCGImage?.height, origH)
+        XCTAssertTrue(vm.canUndoEdit)
+
+        // Second undo restores exact original bytes on disk
+        vm.undoLastEdit()
+        XCTAssertFalse(vm.canUndoEdit)
+        XCTAssertEqual(try Data(contentsOf: imgURL), originalData)
+    }
+
+    func testGIFFlipAndRotateStayNonDestructive() throws {
+        let gifURL = tempDir.appendingPathComponent("keep_me.gif")
+        guard let dest = CGImageDestinationCreateWithURL(gifURL as CFURL, UTType.gif.identifier as CFString, 2, nil) else {
+            XCTFail("Could not create GIF destination")
+            return
+        }
+        CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+        let frameProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.1]] as CFDictionary
+        for color in [NSColor.red, NSColor.green] {
+            let size = NSSize(width: 40, height: 40)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            color.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            img.unlockFocus()
+            var rect = NSRect(origin: .zero, size: size)
+            guard let cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
+                XCTFail("Could not build GIF frame")
+                return
+            }
+            CGImageDestinationAddImage(dest, cg, frameProps)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let originalBytes = try Data(contentsOf: gifURL)
+
+        let vm = PhotoViewerViewModel()
+        vm.open(urls: [gifURL])
+        vm.loadCurrentImageSynchronously()
+
+        vm.toggleFlipHorizontal()
+        vm.rotateRight()
+        XCTAssertTrue(vm.isFlippedHorizontally)
+        XCTAssertEqual(vm.rotationDegrees, 90)
+        XCTAssertEqual(try Data(contentsOf: gifURL), originalBytes, "GIF file on disk must remain untouched")
+
+        vm.undoLastEdit()
+        XCTAssertEqual(vm.rotationDegrees, 0)
+        XCTAssertTrue(vm.isFlippedHorizontally)
+        vm.undoLastEdit()
+        XCTAssertFalse(vm.isFlippedHorizontally)
     }
 }

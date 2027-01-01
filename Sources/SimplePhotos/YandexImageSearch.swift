@@ -77,7 +77,7 @@ public enum YandexImageSearch {
     }
 
     /// Builds the Yandex Image Search result URL from the uploaded image URL.
-    public static func buildSearchURL(uploadedImageURL: String, zone: String = "com") -> URL? {
+    public static func buildSearchURL(uploadedImageURL: String, zone: String = "ru") -> URL? {
         let encoded = encodeURIComponent(uploadedImageURL)
         return URL(string: "https://yandex.\(zone)/images/search?rpt=imageview&url=\(encoded)")
     }
@@ -108,11 +108,11 @@ public enum YandexImageSearch {
 
         let decoded = try JSONDecoder().decode(UploadResponse.self, from: data)
         if let remoteImageURL = decoded.url,
-           let searchURL = buildSearchURL(uploadedImageURL: remoteImageURL, zone: "com") {
+           let searchURL = buildSearchURL(uploadedImageURL: remoteImageURL, zone: "ru") {
             return searchURL
         }
         if let cbirId = decoded.cbir_id,
-           let fallbackURL = URL(string: "https://yandex.com/images/search?rpt=imageview&cbir_id=\(encodeURIComponent(cbirId))") {
+           let fallbackURL = URL(string: "https://yandex.ru/images/search?rpt=imageview&cbir_id=\(encodeURIComponent(cbirId))") {
             return fallbackURL
         }
 

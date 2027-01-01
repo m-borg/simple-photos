@@ -224,7 +224,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let editMenu = NSMenu(title: "Edit")
         editMenuItem.submenu = editMenu
 
-        let undoItem = NSMenuItem(title: "Undo Crop", action: #selector(menuUndoEdit), keyEquivalent: "z")
+        let undoItem = NSMenuItem(title: "Undo", action: #selector(menuUndoEdit), keyEquivalent: "z")
         undoItem.target = self
         editMenu.addItem(undoItem)
 
@@ -238,6 +238,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         removeBgItem.keyEquivalentModifierMask = [.command, .shift]
         removeBgItem.target = self
         editMenu.addItem(removeBgItem)
+
+        let removeBgPSItem = NSMenuItem(title: "Remove Background with Photoshop", action: #selector(menuRemoveBackgroundWithPhotoshop), keyEquivalent: "")
+        removeBgPSItem.target = self
+        editMenu.addItem(removeBgPSItem)
 
         let copyImgItem = NSMenuItem(title: "Copy Image / Selection", action: #selector(menuCopyImage), keyEquivalent: "c")
         copyImgItem.target = self
@@ -335,8 +339,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func menuRevealInFinder() { viewModel.revealInFinder() }
     @objc private func menuMoveToTrash() { viewModel.moveCurrentImageToTrash() }
     @objc private func menuUndoEdit() { viewModel.undoLastEdit() }
-    @objc private func menuCropSelection() { viewModel.toggleCropMode() }
+    @objc private func menuCropSelection() { viewModel.cropOrStartCropMode() }
     @objc private func menuRemoveBackground() { viewModel.removeBackgroundFromCurrentImage() }
+    @objc private func menuRemoveBackgroundWithPhotoshop() { viewModel.removeBackgroundWithPhotoshop() }
     @objc private func menuCopyImage() { viewModel.copyImageToClipboard() }
     @objc private func menuCopyPath() { viewModel.copyFilePathToClipboard() }
     @objc private func menuPrevPhoto() { viewModel.previousImage() }
@@ -357,24 +362,49 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     @objc private func menuToggleFullscreen() { viewModel.toggleFullScreen() }
 
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(menuToggleAutoBackground) {
+        guard let action = menuItem.action else { return true }
+        switch action {
+        case #selector(menuToggleAutoBackground):
             menuItem.state = viewModel.autoBackgroundColorEnabled ? .on : .off
             return true
-        }
-        if menuItem.action == #selector(menuSetDefaultViewer) {
+        case #selector(menuSetDefaultViewer):
             menuItem.state = viewModel.isDefaultImageViewer ? .on : .off
             return !viewModel.isUpdatingDefaultViewer
-        }
-        if menuItem.action == #selector(menuRestorePreviewViewer) {
+        case #selector(menuRestorePreviewViewer):
             return !viewModel.isUpdatingDefaultViewer
-        }
-        if menuItem.action == #selector(menuUndoEdit) {
+        case #selector(menuUndoEdit):
             return viewModel.canUndoEdit
-        }
-        if menuItem.action == #selector(menuCropSelection) {
+        case #selector(menuCropSelection):
+            menuItem.title = viewModel.hasActiveSelection ? "Crop to Selection" : "Crop"
             return viewModel.hasImages
+        case #selector(menuRemoveBackground):
+            return viewModel.hasImages && !viewModel.isRemovingBackground
+        case #selector(menuRemoveBackgroundWithPhotoshop):
+            menuItem.isHidden = !viewModel.isPhotoshopInstalled
+            return viewModel.hasImages && !viewModel.isRemovingBackground && viewModel.isPhotoshopInstalled
+        case #selector(menuSearchYandex):
+            return viewModel.hasImages && !viewModel.isSearchingYandex
+        case #selector(menuPrevPhoto), #selector(menuNextPhoto):
+            return viewModel.canNavigate
+        case #selector(menuToggleSlideshow):
+            menuItem.title = viewModel.isSlideshowActive ? "Pause Slideshow" : "Play Slideshow"
+            return viewModel.canNavigate
+        case #selector(menuRevealInFinder),
+             #selector(menuMoveToTrash),
+             #selector(menuCopyImage),
+             #selector(menuCopyPath),
+             #selector(menuZoomIn),
+             #selector(menuZoomOut),
+             #selector(menuZoomFit),
+             #selector(menuZoomActual),
+             #selector(menuRotateLeft),
+             #selector(menuRotateRight),
+             #selector(menuFlipHorizontal),
+             #selector(menuSetWallpaper):
+            return viewModel.hasImages
+        default:
+            return true
         }
-        return true
     }
 
     // MARK: - Keyboard Monitor
@@ -504,7 +534,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     if isShift {
                         viewModel.removeBackgroundFromCurrentImage()
                     } else {
-                        viewModel.toggleCropMode()
+                        viewModel.cropOrStartCropMode()
                     }
                     return true
                 }

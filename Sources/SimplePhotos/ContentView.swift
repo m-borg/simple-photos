@@ -40,8 +40,34 @@ public struct ContentView: View {
                         emptyWelcomeState
                     }
 
-                    // Subtle Toast Notification (Windowed mode only)
-                    if !viewModel.isFullScreen, let toast = viewModel.statusToast {
+                    // Persistent Progress Indicator (while Remove Background / Photoshop is running)
+                    if !viewModel.isFullScreen, viewModel.isRemovingBackground {
+                        VStack {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .controlSize(.small)
+                                    .colorScheme(.dark)
+                                Text(viewModel.backgroundRemovalStatus ?? "Removing background…")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.95))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Self.windowsBottomBarGrey)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                            .padding(.top, 12)
+                            Spacer()
+                        }
+                        .allowsHitTesting(false)
+                    } else if !viewModel.isFullScreen, let toast = viewModel.statusToast {
                         VStack {
                             Text(toast)
                                 .font(.system(size: 12, weight: .medium))
@@ -106,20 +132,9 @@ public struct ContentView: View {
     // MARK: - Windows 11 Photos Top Toolbar
 
     private var windowsTopBar: some View {
-        ZStack {
-            // Centered Filename (click to rename inline; never overlaps left/right buttons or the photo)
-            if viewModel.hasImages {
-                EditableTopBarFilenameView(viewModel: viewModel)
-                    .padding(.horizontal, 260)
-            } else {
-                Text("Simple Photos")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.75))
-                    .allowsHitTesting(false)
-            }
-
+        HStack(spacing: 8) {
+            // Left group: macOS Liquid Glass window buttons + toolbar icons
             HStack(spacing: 4) {
-                // Space for macOS Liquid Glass close/minimize/zoom window buttons
                 Spacer()
                     .frame(width: 80)
 
@@ -134,13 +149,20 @@ public struct ContentView: View {
                     }
 
                     // Native macOS Remove Background (Quick Actions -> Remove Background)
-                    WinBarIconButton(
-                        systemName: "person.and.background.dotted",
-                        isActive: viewModel.isRemovingBackground,
-                        isDisabled: viewModel.isRemovingBackground,
-                        help: "Remove Background (Creates new PNG)"
-                    ) {
-                        viewModel.removeBackgroundFromCurrentImage()
+                    if viewModel.isRemovingBackground {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .controlSize(.small)
+                            .colorScheme(.dark)
+                            .frame(width: 30, height: 26)
+                            .help(viewModel.backgroundRemovalStatus ?? "Removing background…")
+                    } else {
+                        WinBarIconButton(
+                            systemName: "person.and.background.dotted",
+                            help: "Remove Background (Creates new PNG)"
+                        ) {
+                            viewModel.removeBackgroundFromCurrentImage()
+                        }
                     }
 
                     if viewModel.canUndoEdit {
@@ -195,10 +217,26 @@ public struct ContentView: View {
                 ) {
                     presentMoreOptionsMenu()
                 }
+            }
+            .fixedSize(horizontal: true, vertical: false)
 
-                Spacer()
+            // Center flexible slot: Filename (strictly between left icons and right button so it can never overlap)
+            Group {
+                if viewModel.hasImages {
+                    EditableTopBarFilenameView(viewModel: viewModel)
+                } else {
+                    Text("Simple Photos")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.75))
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(minWidth: 60, maxWidth: .infinity)
+            .clipped()
 
-                // Right side button (matching Windows Photos "Open with" / Finder button)
+            // Right group: Show in Finder / Open button
+            Group {
                 if viewModel.hasImages {
                     Button {
                         viewModel.revealInFinder()
@@ -244,6 +282,7 @@ public struct ContentView: View {
                     .padding(.trailing, 12)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .frame(height: 42)
         .background(Self.windowsTopBarGrey)
@@ -652,6 +691,14 @@ public struct ContentView: View {
                 viewModel?.beginRenamingCurrentImage()
             })
 
+            if viewModel.isPhotoshopInstalled {
+                let psItem = ActionMenuItem(title: "Remove Background with Photoshop") { [weak viewModel] in
+                    viewModel?.removeBackgroundWithPhotoshop()
+                }
+                psItem.isEnabled = !viewModel.isRemovingBackground
+                menu.addItem(psItem)
+            }
+
             menu.addItem(ActionMenuItem(title: "Rotate Left") { [weak viewModel] in
                 viewModel?.rotateLeft()
             })
@@ -868,7 +915,7 @@ private struct EditableTopBarFilenameView: View {
                 viewModel.cancelRenamingCurrentImage()
             }
         )
-        .frame(maxWidth: 360, maxHeight: 22)
+        .frame(maxWidth: .infinity, maxHeight: 22)
     }
 }
 
@@ -944,8 +991,10 @@ private struct PlainFilenameTextField: NSViewRepresentable {
         tf.delegate = context.coordinator
         tf.cell?.usesSingleLineMode = true
         tf.cell?.wraps = false
-        tf.cell?.isScrollable = true
+        tf.cell?.isScrollable = false
         tf.cell?.lineBreakMode = .byTruncatingMiddle
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.setContentHuggingPriority(.defaultLow, for: .horizontal)
         tf.refusesFirstResponder = true
 
         tf.onStartEditing = { [weak tf, weak coord = context.coordinator] in
@@ -960,6 +1009,7 @@ private struct PlainFilenameTextField: NSViewRepresentable {
 
     func updateNSView(_ nsView: FilenameNSTextField, context: Context) {
         context.coordinator.parent = self
+        nsView.cell?.isScrollable = isEditing
         if !isEditing && nsView.currentEditor() != nil {
             context.coordinator.didCancel = true
             nsView.abortEditing()

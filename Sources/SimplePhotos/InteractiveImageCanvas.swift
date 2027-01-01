@@ -244,6 +244,14 @@ public final class InteractiveCanvasNSView: NSView {
 
     override public func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        if let vm = viewModel {
+            let clamped = clampedPanOffset(vm.panOffset, forZoom: vm.zoomScale)
+            if clamped != vm.panOffset {
+                DispatchQueue.main.async { [weak vm] in
+                    vm?.panOffset = clamped
+                }
+            }
+        }
         needsDisplay = true
     }
 
@@ -362,8 +370,16 @@ public final class InteractiveCanvasNSView: NSView {
         let drawW = rawW * fitScale * zoom
         let drawH = rawH * fitScale * zoom
 
-        let centerX = availW * 0.5 + vm.panOffset.width
-        let centerY = availH * 0.5 + vm.panOffset.height
+        let effectivePan = clampedPanOffset(vm.panOffset, forZoom: zoom)
+        if effectivePan != vm.panOffset {
+            DispatchQueue.main.async { [weak vm] in
+                guard let vm else { return }
+                vm.panOffset = effectivePan
+            }
+        }
+
+        let centerX = availW * 0.5 + effectivePan.width
+        let centerY = availH * 0.5 + effectivePan.height
 
         ctx.saveGState()
         ctx.interpolationQuality = zoom > 3.0 ? .none : .high
@@ -711,11 +727,17 @@ public final class InteractiveCanvasNSView: NSView {
     }
 
     override public func mouseExited(with event: NSEvent) {
+        if isPanningImage && (NSEvent.pressedMouseButtons & 1) == 0 {
+            isPanningImage = false
+            lastDragLocation = nil
+        }
         if hoveredInlineButton != nil {
             hoveredInlineButton = nil
             needsDisplay = true
         }
-        NSCursor.arrow.set()
+        if !isPanningImage {
+            NSCursor.arrow.set()
+        }
     }
 
     override public func mouseDown(with event: NSEvent) {
@@ -773,7 +795,7 @@ public final class InteractiveCanvasNSView: NSView {
         if vm.zoomScale > 1.01 && !vm.isCropToolActive {
             isPanningImage = true
             lastDragLocation = pt
-            NSCursor.closedHand.push()
+            NSCursor.closedHand.set()
             return
         }
 
@@ -988,7 +1010,7 @@ public final class InteractiveCanvasNSView: NSView {
         if isPanningImage {
             isPanningImage = false
             lastDragLocation = nil
-            NSCursor.pop()
+            updateCursor(for: pt)
 
             if vm.canNavigate, let origin = mouseDownOrigin {
                 if hypot(pt.x - origin.x, pt.y - origin.y) < 5.0 {
@@ -1235,6 +1257,12 @@ public final class InteractiveCanvasNSView: NSView {
         removeBgItem.target = self
         menu.addItem(removeBgItem)
 
+        if vm.isPhotoshopInstalled {
+            let removeBgPSItem = NSMenuItem(title: "Remove Background with Photoshop", action: #selector(ctxRemoveBackgroundWithPhotoshop), keyEquivalent: "")
+            removeBgPSItem.target = self
+            menu.addItem(removeBgPSItem)
+        }
+
         if vm.canUndoEdit {
             let undoItem = NSMenuItem(title: "Undo", action: #selector(ctxUndoEdit), keyEquivalent: "z")
             undoItem.target = self
@@ -1339,6 +1367,7 @@ public final class InteractiveCanvasNSView: NSView {
     @objc private func ctxToggleCropMode() { viewModel?.toggleCropMode() }
     @objc private func ctxCropToSelection() { viewModel?.cropToSelection() }
     @objc private func ctxRemoveBackground() { viewModel?.removeBackgroundFromCurrentImage() }
+    @objc private func ctxRemoveBackgroundWithPhotoshop() { viewModel?.removeBackgroundWithPhotoshop() }
     @objc private func ctxClearSelection() { viewModel?.clearSelection() }
     @objc private func ctxUndoEdit() { viewModel?.undoLastEdit() }
     @objc private func ctxFullScreen() { viewModel?.toggleFullScreen() }
